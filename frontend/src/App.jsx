@@ -172,32 +172,26 @@ export default function App() {
     setActionMessage('Selection cleared.');
   }
 
-  // Run Gemini Flash-Lite ONLY on selected rows; stop immediately on quota/rate-limit error
-  async function runFlashLiteOnSelected() {
-    if (isRunning) return;
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
 
-    if (selectedIds.length === 0) {
-      setActionMessage('Select at least one row or click "Test with 2 rows".');
-      return;
-    }
+  // Calls /api/analyze with exponential backoff for temporary errors (503, 500, 502, 504, 429).
+  // Does NOT retry permanent errors (400, 401, 403, 404, missing API key).
+  async function analyzeRowWithRetry(row, labelPrefix) {
+    const MAX_RETRIES = 3;
+    const BASE_DELAY_MS = 1000;
+    let lastData = null;
 
-    const targetRows = shipments.filter((r) => selectedIds.includes(r.Shipment_ID));
-    if (targetRows.length === 0) {
-      setActionMessage('Selected rows were not found in the loaded dataset.');
-      return;
-    }
-
-    setIsRunning(true);
-    setQuotaError('');
-    setActionMessage('');
-
-    let completedInRun = 0;
-
-    for (let i = 0; i < targetRows.length; i++) {
-      const row = targetRows[i];
+    for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
       setProgressText(
-        `Running Gemini Flash-Lite on ${row.Shipment_ID} (${i + 1}/${targetRows.length})...`
+        attempt === 1
+          ? `${labelPrefix} ${row.Shipment_ID}...`
+          : `${labelPrefix} ${row.Shipment_ID} (retry ${attempt - 1}/${MAX_RETRIES})...`
       );
+
+      let resStatus = 0;
+      let data;
 
       try {
         const res = await fetch('/api/analyze', {
@@ -208,52 +202,155 @@ export default function App() {
             trackingEvent: row.Tracking_Event,
           }),
         });
+        resStatus = res.status;
 
         const text = await res.text();
-        let data;
         try {
           data = JSON.parse(text);
         } catch {
+          const isTempHttp = [500, 502, 503, 504, 429].includes(res.status);
           data = {
             success: false,
+            retryable: isTempHttp,
             responseTimeMs: 0,
-            error: `Backend returned non-JSON response (HTTP ${res.status}).`,
+            error: isTempHttp
+              ? 'AI service is temporarily unavailable. Please retry.'
+              : `Unexpected server response (HTTP ${res.status}).`,
           };
         }
+      } catch {
+        data = {
+          success: false,
+          retryable: true,
+          responseTimeMs: 0,
+          error: 'Temporary network error contacting AI service.',
+        };
+      }
 
-        setAiResults((prev) => ({ ...prev, [row.Shipment_ID]: data }));
-        if (data.success && data.data?.customerUpdateDraft) {
-          setEditedDrafts((prev) => {
-            if (prev[row.Shipment_ID] !== undefined) return prev;
-            return { ...prev, [row.Shipment_ID]: data.data.customerUpdateDraft };
-          });
-        }
+      lastData = data;
 
-        if (res.status === 429 || data.isQuotaError) {
-          setQuotaError(
-            data.error ||
-              'Gemini API quota or rate limit reached. Processing stopped.'
-          );
+      if (data.success) {
+        return data;
+      }
+
+      const isTemporary =
+        data.retryable === true || [500, 502, 503, 504, 429].includes(resStatus);
+
+      // Do not retry permanent errors (invalid API key, 400, 404, missing key)
+      if (!isTemporary || attempt > MAX_RETRIES) {
+        return lastData;
+      }
+
+      const delayMs = BASE_DELAY_MS * Math.pow(2, attempt - 1);
+      setProgressText(
+        `AI service busy on ${row.Shipment_ID} — retrying in ${Math.round(
+          delayMs / 1000
+        )}s (attempt ${attempt + 1}/${MAX_RETRIES + 1})...`
+      );
+      await sleep(delayMs);
+    }
+
+    return lastData;
+  }
+
+  function storeRowResult(shipmentId, data) {
+    setAiResults((prev) => {
+      // Never overwrite an already successful result with an error
+      if (prev[shipmentId]?.success && !data.success) {
+        return prev;
+      }
+      return { ...prev, [shipmentId]: data };
+    });
+
+    if (data.success && data.data?.customerUpdateDraft) {
+      setEditedDrafts((prev) => {
+        if (prev[shipmentId] !== undefined) return prev;
+        return { ...prev, [shipmentId]: data.data.customerUpdateDraft };
+      });
+    }
+  }
+
+  // Run Gemini Flash-Lite ONLY on selected rows that have not already succeeded
+  async function runFlashLiteOnSelected(rowsOverride = null) {
+    if (isRunning) return;
+
+    let targetRows;
+    if (Array.isArray(rowsOverride)) {
+      targetRows = rowsOverride;
+    } else {
+      if (selectedIds.length === 0) {
+        setActionMessage('Select at least one row or click "Test with 2 rows".');
+        return;
+      }
+      targetRows = shipments.filter(
+        (r) => selectedIds.includes(r.Shipment_ID) && !aiResults[r.Shipment_ID]?.success
+      );
+      if (targetRows.length === 0) {
+        setActionMessage('All selected rows have already been processed successfully.');
+        return;
+      }
+    }
+
+    setIsRunning(true);
+    setQuotaError('');
+    setActionMessage('');
+
+    let completedInRun = 0;
+    let failedInRun = 0;
+    let lastFailureMsg = '';
+
+    for (let i = 0; i < targetRows.length; i++) {
+      const row = targetRows[i];
+      const data = await analyzeRowWithRetry(
+        row,
+        `Processing (${i + 1}/${targetRows.length})`
+      );
+
+      storeRowResult(row.Shipment_ID, data);
+
+      if (data.success) {
+        completedInRun += 1;
+      } else {
+        failedInRun += 1;
+        lastFailureMsg = data.error || 'AI service is temporarily unavailable.';
+        // Permanent auth/config error: stop batch immediately
+        if (data.retryable === false) {
+          setQuotaError(lastFailureMsg);
           break;
         }
-        completedInRun += 1;
-      } catch (err) {
-        setAiResults((prev) => ({
-          ...prev,
-          [row.Shipment_ID]: {
-            success: false,
-            responseTimeMs: 0,
-            error: err?.message || 'Network error calling backend.',
-          },
-        }));
       }
     }
 
     setProgressText('');
     setIsRunning(false);
-    if (completedInRun > 0) {
-      setActionMessage(`Completed ${completedInRun} row(s). Review drafts below before copying or exporting.`);
+
+    if (failedInRun > 0 && completedInRun === 0 && !lastFailureMsg.includes('API authentication')) {
+      setQuotaError(
+        'AI service is temporarily unavailable after retry attempts. Failed records are marked as requiring retry.'
+      );
+    } else if (failedInRun > 0 && completedInRun > 0) {
+      setActionMessage(
+        `Completed ${completedInRun} row(s). ${failedInRun} row(s) failed and are marked for retry.`
+      );
+    } else if (completedInRun > 0) {
+      setActionMessage(
+        `Completed ${completedInRun} row(s). Review drafts below before copying or exporting.`
+      );
     }
+  }
+
+  async function retrySingleRow(row) {
+    if (isRunning || aiResults[row.Shipment_ID]?.success) return;
+    await runFlashLiteOnSelected([row]);
+  }
+
+  async function retryAllFailed() {
+    if (isRunning) return;
+    const failedRows = shipments.filter(
+      (r) => aiResults[r.Shipment_ID] && !aiResults[r.Shipment_ID].success
+    );
+    if (failedRows.length === 0) return;
+    await runFlashLiteOnSelected(failedRows);
   }
 
   async function handleCopyDraft(id, text) {
@@ -356,7 +453,7 @@ export default function App() {
       }
     }
     setRuleBasedResults(nextRule);
-    setActionMessage(`Rule-based check run on ${count} untested row(s) (0 API calls).`);
+    setActionMessage(`Rule-based check completed for ${count} untested row(s).`);
   }
 
   // Validation Audit data (clearly separates AI runs from rule-based/untested rows)
@@ -371,7 +468,7 @@ export default function App() {
 
     if (res?.success && res.data) {
       sourceType = 'ai';
-      sourceLabel = `AI Run (${res.modelId || health?.flashLiteModel || 'Flash-Lite'})`;
+      sourceLabel = 'AI Run';
       actualReason = res.data.exceptionReason;
       actualStatus = res.data.shipmentStatus;
     } else if (res?.error) {
@@ -621,12 +718,12 @@ export default function App() {
           </div>
           <div>
             <h1>ShipShift AI</h1>
-            <p>Shipment Exception &amp; Customer Update Workflow · Gemini Flash-Lite</p>
+            <p>Shipment Exception &amp; Customer Update Workflow</p>
           </div>
         </div>
         {(backendError || (health && !health.hasApiKey)) && (
           <span className="pill pill-red">
-            {backendError || 'GEMINI_API_KEY missing in .env'}
+            {backendError || 'AI service not configured'}
           </span>
         )}
       </header>
@@ -884,16 +981,27 @@ export default function App() {
                   </button>
                   <button
                     className="btn btn-primary"
-                    onClick={runFlashLiteOnSelected}
+                    onClick={() => runFlashLiteOnSelected()}
                     disabled={isRunning}
                   >
                     {isRunning
                       ? 'Running...'
-                      : `Run Gemini Flash-Lite (${selectedIds.length} selected)`}
+                      : `Run AI Workflow (${selectedIds.length} selected)`}
                   </button>
+                  {shipments.some((r) => aiResults[r.Shipment_ID] && !aiResults[r.Shipment_ID].success) && (
+                    <button
+                      className="btn btn-outline-blue"
+                      onClick={retryAllFailed}
+                      disabled={isRunning}
+                    >
+                      Retry Failed (
+                      {shipments.filter((r) => aiResults[r.Shipment_ID] && !aiResults[r.Shipment_ID].success).length}
+                      )
+                    </button>
+                  )}
                 </div>
                 <span className="muted">
-                  {Object.keys(aiResults).length} of {shipments.length} processed
+                  {Object.values(aiResults).filter((r) => r?.success).length} of {shipments.length} succeeded
                 </span>
               </div>
 
@@ -938,7 +1046,19 @@ export default function App() {
                                 {res.data.exceptionReason}
                               </span>
                             ) : res?.error ? (
-                              <span className="error-text">{res.error}</span>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
+                                <span className="pill pill-red">Requires Retry</span>
+                                <span className="error-text" style={{ fontSize: '0.8rem' }}>
+                                  {res.error}
+                                </span>
+                                <button
+                                  className="btn btn-sm btn-outline-blue"
+                                  onClick={() => retrySingleRow(row)}
+                                  disabled={isRunning}
+                                >
+                                  Retry
+                                </button>
+                              </div>
                             ) : (
                               <span className="muted">Not run</span>
                             )}
@@ -1028,7 +1148,7 @@ export default function App() {
             <>
               <div className="toolbar">
                 <button className="btn btn-outline-blue" onClick={handleRunRuleBasedOnUntested}>
-                  Run Rule-Based Check on Untested Rows (0 API calls)
+                  Run Rule-Based Check on Untested Rows
                 </button>
               </div>
 
@@ -1256,8 +1376,8 @@ export default function App() {
                   <div style={{ width: '100%' }}>
                     <div style={{ marginBottom: '10px' }}>
                       <strong>Confirm Reliability Test:</strong> Run{' '}
-                      <strong>{relRemainingCalls}</strong> API call(s) on{' '}
-                      <strong>{relSelectedRow?.Shipment_ID}</strong>. Each run may consume API quota.
+                      <strong>{relRemainingCalls}</strong> test run(s) on{' '}
+                      <strong>{relSelectedRow?.Shipment_ID}</strong>.
                     </div>
                     <div className="toolbar-group">
                       <button className="btn btn-primary" onClick={executeReliabilityRuns}>

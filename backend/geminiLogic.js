@@ -62,12 +62,106 @@ export function getConfig() {
   };
 }
 
+/**
+ * Classifies Gemini SDK / HTTP errors into safe, user-friendly messages
+ * and determines whether the error is temporary (retryable) or permanent.
+ */
+function classifyGeminiError(err) {
+  const rawMsg = err instanceof Error ? err.message : String(err || '');
+  const lower = rawMsg.toLowerCase();
+
+  let numericCode = typeof err?.status === 'number' ? err.status : null;
+  if (!numericCode) {
+    const codeMatch = rawMsg.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+    if (codeMatch) numericCode = Number(codeMatch[1]);
+  }
+
+  // Permanent errors — do NOT retry
+  if (
+    numericCode === 401 ||
+    numericCode === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied')
+  ) {
+    return {
+      statusCode: numericCode || 401,
+      retryable: false,
+      isQuotaError: false,
+      message: 'API authentication failed. Check the backend GEMINI_API_KEY configuration.',
+    };
+  }
+
+  if (numericCode === 400 || lower.includes('invalid_argument')) {
+    return {
+      statusCode: 400,
+      retryable: false,
+      isQuotaError: false,
+      message: 'Invalid request sent to the AI service.',
+    };
+  }
+
+  if (numericCode === 404 || lower.includes('not_found')) {
+    return {
+      statusCode: 404,
+      retryable: false,
+      isQuotaError: false,
+      message: 'Configured Gemini model was not found. Check GEMINI_FLASH_LITE_MODEL.',
+    };
+  }
+
+  // Temporary rate-limit / quota errors — retryable with backoff
+  if (
+    numericCode === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota')
+  ) {
+    return {
+      statusCode: 429,
+      retryable: true,
+      isQuotaError: true,
+      message: 'AI service rate limit or quota reached. Please wait a moment and retry.',
+    };
+  }
+
+  // Temporary high-demand / server errors (503, 500, 502, 504) — retryable
+  if (
+    numericCode === 503 ||
+    numericCode === 500 ||
+    numericCode === 502 ||
+    numericCode === 504 ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnreset') ||
+    lower.includes('fetch failed')
+  ) {
+    return {
+      statusCode: numericCode || 503,
+      retryable: true,
+      isQuotaError: false,
+      message: 'AI service is temporarily unavailable due to high demand. Please retry.',
+    };
+  }
+
+  // Unknown error — do not expose raw stack/JSON
+  return {
+    statusCode: 500,
+    retryable: false,
+    isQuotaError: false,
+    message: 'Unable to process shipment with the AI service.',
+  };
+}
+
 export async function analyzeShipment({ shipmentId, trackingEvent }) {
   if (!shipmentId || !trackingEvent) {
     return {
       statusCode: 400,
       body: {
         success: false,
+        retryable: false,
         error: 'Both shipmentId and trackingEvent are required.',
       },
     };
@@ -81,10 +175,10 @@ export async function analyzeShipment({ shipmentId, trackingEvent }) {
       statusCode: 503,
       body: {
         success: false,
+        retryable: false,
         modelId,
         responseTimeMs: 0,
-        error:
-          'GEMINI_API_KEY is not set in environment variables on the backend.',
+        error: 'GEMINI_API_KEY is not configured on the backend.',
       },
     };
   }
@@ -115,9 +209,10 @@ export async function analyzeShipment({ shipmentId, trackingEvent }) {
         statusCode: 200,
         body: {
           success: false,
+          retryable: true,
           modelId,
           responseTimeMs,
-          error: 'Gemini returned an empty response.',
+          error: 'AI service returned an empty response. Please retry.',
         },
       };
     }
@@ -146,24 +241,17 @@ export async function analyzeShipment({ shipmentId, trackingEvent }) {
     };
   } catch (err) {
     const responseTimeMs = Date.now() - startTime;
-    const rawMsg = err instanceof Error ? err.message : 'Gemini API request failed.';
-    const lower = rawMsg.toLowerCase();
-    const isQuotaError =
-      lower.includes('429') ||
-      lower.includes('quota') ||
-      lower.includes('rate limit') ||
-      lower.includes('resource_exhausted');
+    const classified = classifyGeminiError(err);
 
     return {
-      statusCode: isQuotaError ? 429 : 200,
+      statusCode: classified.statusCode,
       body: {
         success: false,
-        isQuotaError,
+        retryable: classified.retryable,
+        isQuotaError: classified.isQuotaError,
         modelId,
         responseTimeMs,
-        error: isQuotaError
-          ? 'Gemini API quota or rate limit reached. Processing stopped—please wait a moment or check your API plan before retrying.'
-          : rawMsg,
+        error: classified.message,
       },
     };
   }
