@@ -38,6 +38,7 @@ export default function App() {
   const [selectedIds, setSelectedIds] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [isDragging, setIsDragging] = useState(false);
+  const [sampleIndex, setSampleIndex] = useState(0);
 
   // Gemini Flash-Lite results & editable drafts (no automatic calls on upload)
   const [aiResults, setAiResults] = useState({});
@@ -129,15 +130,19 @@ export default function App() {
   }
 
   async function handleLoadSample() {
+    const sampleFiles = ['sample_shipment_data.csv', 'sample_shipment_data_2.csv'];
+    const nextIndex = shipments.length === 0 ? 0 : (sampleIndex + 1) % sampleFiles.length;
+    const filename = sampleFiles[nextIndex];
     try {
-      const res = await fetch('/sample_shipment_data.csv');
+      const res = await fetch(`/${filename}`);
       if (!res.ok) throw new Error('Sample CSV not found.');
       const text = await res.text();
       const result = parseShipmentCsv(text);
       if (result.error) {
         setCsvError(result.error);
       } else {
-        resetAfterUpload(result.rows, 'sample_shipment_data.csv');
+        setSampleIndex(nextIndex);
+        resetAfterUpload(result.rows, filename);
       }
     } catch (err) {
       setCsvError(err.message || 'Failed to load sample CSV.');
